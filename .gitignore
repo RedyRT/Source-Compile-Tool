@@ -1,0 +1,29 @@
+# Runtime settings, local presets, logs, and build output
+/config/
+/logs/
+/build/
+/dist/
+/SourceCompileTool/config/
+/SourceCompileTool/logs/
+/SourceCompileTool/build/
+/SourceCompileTool/dist/
+
+# Python environments and generated caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local backups and reference material
+/.local-install.*/
+mainBackup*.py
+/riggs9162 parameters (reference only)/
+
+# Legacy installed copy; tracked sources live in SourceCompileTool/
+/CompilePalX.spec
+/assets/
+/compile.bat
+/half life icons PNG/
+/icon.ico
+/main.py
+/requirements.txt
