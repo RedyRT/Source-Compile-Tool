@@ -49,7 +49,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from PySide6.QtCore import (
     QAbstractListModel, QByteArray, QEasingCurve, QEvent, QMimeData, QModelIndex,
     QPersistentModelIndex, QObject, QPropertyAnimation, QSettings, QSize, Qt, QThread, QTimer,
-    Signal, Slot,
+    QVariantAnimation, Signal, Slot,
 )
 from PySide6.QtGui import (
     QAction, QBrush, QColor, QDragEnterEvent, QDropEvent, QFont, QIcon,
@@ -2789,8 +2789,9 @@ class CompileWorker(QThread):
             return
         total = len(enabled) * len(self.maps)
         step = 0
+        self.progress.emit(0, total)
         try:
-            for map_path in self.maps:
+            for map_index, map_path in enumerate(self.maps, start=1):
                 if self._cancelled:
                     break
                 from_bsp = map_path.suffix.lower() == ".bsp"
@@ -2803,12 +2804,14 @@ class CompileWorker(QThread):
                     if self._cancelled:
                         break
                     step += 1
-                    self.progress.emit(step, total)
-                    self.step_start.emit(f"{process.kind.value} — {map_path.name}")
+                    self.step_start.emit(
+                        f"{process.kind.value} — map {map_index}/{len(self.maps)}: "
+                        f"{map_path.name} — step {step}/{total}")
 
                     if process.kind == ProcessKind.VBSP and from_bsp:
                         self.log_line.emit("VBSP skipped: a .bsp was selected directly",
                                            LogSeverity.INFO.value)
+                        self.progress.emit(step, total)
                         continue
                     if not self._run_one(process, vmf, bsp):
                         if self._cancelled:
@@ -2817,6 +2820,7 @@ class CompileWorker(QThread):
                             f"Step {process.kind.value} failed for {map_path.name}",
                             time.time() - t0)
                         return
+                    self.progress.emit(step, total)
 
             if self._cancelled:
                 self.finished_err.emit(self.CANCELLED, time.time() - t0)
@@ -4924,6 +4928,71 @@ def theme_palette(theme: str) -> QPalette:
     return pal
 
 
+class SmoothProgressBar(QProgressBar):
+    """QProgressBar that fills smoothly instead of jumping between steps.
+
+    The public API (setRange / setValue / value / format) works in real units
+    (steps). Internally the bar runs on a x1000 scale and a QVariantAnimation
+    glides it to the new value. %v / %m in the format string show real steps,
+    %p follows the animated position.
+    """
+
+    _SCALE = 1000
+    _MIN_MS = 350       # shortest animation
+    _MAX_EXTRA_MS = 1200  # extra time for a jump across the whole bar
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._lo = 0
+        self._hi = 100
+        self._real = 0
+        self._anim = QVariantAnimation(self)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim)
+        super().setRange(0, self._hi * self._SCALE)
+        super().setValue(0)
+
+    def _on_anim(self, v: Any) -> None:
+        super().setValue(int(v))
+
+    def setRange(self, minimum: int, maximum: int) -> None:
+        if minimum == self._lo and maximum == self._hi:
+            return  # same range: don't interrupt a running animation
+        self._anim.stop()
+        self._lo, self._hi = minimum, maximum
+        self._real = max(minimum, min(maximum, self._real))
+        super().setRange(minimum * self._SCALE, maximum * self._SCALE)
+        super().setValue(self._real * self._SCALE)
+
+    def setValue(self, value: int) -> None:
+        value = max(self._lo, min(self._hi, value))
+        self._real = value
+        target = value * self._SCALE
+        current = super().value()
+        self._anim.stop()
+        if value <= self._lo or target <= current:
+            super().setValue(target)  # reset / going backwards: no animation
+            return
+        span = max(1, (self._hi - self._lo) * self._SCALE)
+        frac = (target - current) / span
+        self._anim.setDuration(int(self._MIN_MS + self._MAX_EXTRA_MS * frac))
+        self._anim.setStartValue(current)
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def value(self) -> int:
+        return self._real
+
+    def text(self) -> str:
+        fmt = self.format()
+        span = max(1, (self._hi - self._lo) * self._SCALE)
+        pos = QProgressBar.value(self) - self._lo * self._SCALE
+        pct = int(round(100 * pos / span))
+        return (fmt.replace("%p", str(pct))
+                   .replace("%v", str(self._real))
+                   .replace("%m", str(self._hi)))
+
+
 class MainWindow(QMainWindow):
     discover_requested = Signal()
     _style_ready = False
@@ -4985,7 +5054,7 @@ class MainWindow(QMainWindow):
         self._act_compile.triggered.connect(self._on_compile_clicked)
         tb.addAction(self._act_compile)
         self._act_cancel = QAction(qicon("cancel", "#f85149"), " Cancel", self)
-        self._act_cancel.triggered.connect(self._compile.cancel)
+        self._act_cancel.triggered.connect(self._on_cancel_clicked)
         self._act_cancel.setEnabled(False)
         tb.addAction(self._act_cancel)
         tb.addSeparator()
@@ -5043,8 +5112,9 @@ class MainWindow(QMainWindow):
         self._step_lbl = QLabel("Idle")
         self._step_lbl.setStyleSheet("color: #8b949e; font-size: 12px;")
         bottom.addWidget(self._step_lbl, 0)
-        self._progress = QProgressBar()
+        self._progress = SmoothProgressBar()
         self._progress.setRange(0, 100)
+        self._progress.setFormat("%p% · %v/%m completed")
         bottom.addWidget(self._progress, 1)
         self._timer_lbl = QLabel("00:00")
         self._timer_lbl.setStyleSheet(
@@ -5153,6 +5223,11 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Compiling...")
         self._compile.start(game, preset, maps)
 
+    def _on_cancel_clicked(self) -> None:
+        self._compile.cancel()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+
     def _finish_ui(self) -> None:
         self._timer.stop()
         self._stage_anim_timer.stop()
@@ -5169,7 +5244,8 @@ class MainWindow(QMainWindow):
 
     def _on_progress(self, step: int, total: int) -> None:
         if total > 0:
-            self._progress.setValue(int(100 * step / total))
+            self._progress.setRange(0, total)
+            self._progress.setValue(step)
 
     def _on_step_start(self, name: str) -> None:
         self._step_lbl.setText(name)
@@ -5196,6 +5272,8 @@ class MainWindow(QMainWindow):
     def _on_done_err(self, msg: str, elapsed: float) -> None:
         self._finish_ui()
         if msg == CompileWorker.CANCELLED:
+            self._progress.setRange(0, 100)
+            self._progress.setValue(0)
             self._step_lbl.setText("Cancelled")
             self.statusBar().showMessage("Compile cancelled")
             return
