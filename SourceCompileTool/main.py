@@ -38,13 +38,15 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, cast
 
 from PySide6.QtCore import (
     QAbstractListModel, QByteArray, QEasingCurve, QEvent, QMimeData, QModelIndex,
@@ -619,6 +621,15 @@ DEFAULT_PARAMETER_FILES: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
                 warn="CS:GO only."),
         ],
         "toolsplusplus": [
+            _PD("Hide info_lighting warning (Tools++)", "-noinfolightingwarning",
+                "Suppress warnings for info_lighting on dynamic entities."),
+            _PD("Use lightmap bias (Tools++)", "-lightmapbias",
+                "Use the lightmapbias key on brush sides instead of lightmapscale."),
+            _PD("No prop lightmaps (Tools++)", "-noproplightmaps",
+                "Disable per-texel static prop lightmaps (static prop format 15)."),
+            _PD("Prop luxel density (Tools++)", "-propluxeldensity",
+                "Multiply static prop lightmap resolution.", True, dval="1"),
+            _PD("Prop debug (Tools++)", "-propdebug", "Log each static prop model."),
             _PD("No leak test (Tools++)", "-noleaktest",
                 "Disables leaktest, which is enabled by default in VBSP++.", tp=True),
             _PD("Max luxel scale (Tools++)", "-maxluxelscale",
@@ -1154,10 +1165,15 @@ DEFAULT_PARAMETER_FILES: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
                 "Deletes all .vtf files in the map."),
         ],
         "toolsplusplus": [
+            _PD("Automatic packing (Packer++)", "-pack",
+                "Pack map dependencies using packrules.cfg instead of repacking.",
+                warn="Experimental; not all games are supported."),
+            _PD("Zstd compression (Packer++)", "-zstd",
+                "Use Zstd with -compress. Requires engine support."),
             _PD("Verbose (Tools++)", "-verbose",
-                "More detailed information (BSPZIP++).", tp=True),
+                "More detailed information.", tp=True),
             _PD("Threads (Tools++)", "-threads",
-                "Compression threads (BSPZIP++).", True, vtype="int", tp=True),
+                "Number of repacking threads.", True, vtype="int", dval="1", tp=True),
         ],
     },
     "COPY": {"parameters": [], "toolsplusplus": []},
@@ -1275,7 +1291,27 @@ for _section in DEFAULT_PARAMETER_FILES["VRAD"].values():
             _entry["DefaultValue"] = _VRAD_VALUE_DEFAULTS.get(_entry["Parameter"], "")
 
 
-PARAMS_SCHEMA = 4  # bump when the embedded catalog changes: refreshes config/parameters/*.json
+for _compiler in ("VBSP", "VVIS", "VRAD"):
+    DEFAULT_PARAMETER_FILES[_compiler]["toolsplusplus"].extend([
+        _PD("Compiler log (Tools++)", "-log", "Override the compiler log path.", True),
+        _PD("Steam directory (Tools++)", "-steampath",
+            "Steam installation used to resolve AppID mounts.", True, vfile=True, vfolder=True),
+    ])
+DEFAULT_PARAMETER_FILES["VVIS"]["toolsplusplus"].append(
+    _PD("Disable AVX-512 (Tools++)", "-noavx512", "Do not use the AVX-512 code path."))
+for _compiler in ("VBSP", "VRAD"):
+    DEFAULT_PARAMETER_FILES[_compiler]["toolsplusplus"].append(
+        _PD("Strata BSP (Tools++)", "-strata", "Use the Strata Source BSP format."))
+DEFAULT_PARAMETER_FILES["VRAD"]["toolsplusplus"].extend(
+    _PD(f"{_name} BSP (Tools++)", _flag, f"Use the {_name} BSP format.")
+    for _name, _flag in (
+        ("SDK 2013 singleplayer", "-singleplayer"), ("L4D2", "-l4d2"),
+        ("Portal 2", "-portal2"), ("Alien Swarm", "-asw"),
+        ("CS:GO", "-csgo"), ("Insurgency", "-insurgency"),
+    )
+)
+
+PARAMS_SCHEMA = 5  # bump when the embedded catalog changes: refreshes config/parameters/*.json
 PARAMS_SCHEMA_FILE: Path = PARAMETERS_DIR / ".schema"
 
 
@@ -1443,7 +1479,7 @@ class GameConfig:
             ProcessKind.BSPZIP: self.bspzip_path,
         }.get(kind)
         if exe is not None:
-            return exe.stem.endswith("++")
+            return exe.stem.lower().endswith(("++", "plusplus"))
         return self.tools_plus_plus
 
     @property
@@ -1547,7 +1583,8 @@ class ProcessConfig:
         if self.kind in (ProcessKind.VBSP, ProcessKind.VVIS, ProcessKind.VRAD):
             return game + opts + ([base] if base else [])
         if self.kind == ProcessKind.BSPZIP:
-            return ["-repack"] + game + opts + ([str(bsp_path)] if bsp_path else [])
+            mode, opts = self._bspzip_options(opts)
+            return [mode] + game + opts + ([str(bsp_path)] if bsp_path else [])
         if self.kind == ProcessKind.CUBEMAPS:
             return game + opts + ["-buildcubemaps"] + (["+map", map_name] if map_name else [])
         if self.kind == ProcessKind.GAME:
@@ -1558,6 +1595,12 @@ class ProcessConfig:
         if self.kind in (ProcessKind.COPY, ProcessKind.PACK):
             return []   # COPY is internal; PACK runs CompileWorker._pack_bsp
         return opts
+
+    @staticmethod
+    def _bspzip_options(opts: List[str]) -> Tuple[str, List[str]]:
+        if "-pack" in opts:
+            return "-pack", [arg for arg in opts if arg != "-pack"]
+        return "-repack", opts
 
     def preview_command(self, allow_plus: bool = True) -> str:
         """Human-readable command line with placeholders, like CompilePal++'s
@@ -1576,7 +1619,8 @@ class ProcessConfig:
             return " ".join(["-game $game$ -bsp $bsp$ -bspZip $bspZip$ -keys $keys$", *opts])
         parts: List[str] = []
         if kind == ProcessKind.BSPZIP:
-            parts.append("-repack")
+            mode, opts = self._bspzip_options(opts)
+            parts.append(mode)
         parts.extend(opts)
         if kind in (ProcessKind.VBSP, ProcessKind.VVIS):
             parts.append("-game $game$ $map$")
@@ -2101,12 +2145,27 @@ class PresetModel(QObject):
         ))
 
     def _save(self) -> None:
+        temporary = None
         try:
-            PRESETS_FILE.write_text(
-                json.dumps([p.to_dict() for p in self._presets], indent=2, ensure_ascii=False),
-                encoding="utf-8")
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=PRESETS_FILE.parent,
+                prefix=f"{PRESETS_FILE.name}.", suffix=".tmp", delete=False,
+            ) as output:
+                temporary = Path(output.name)
+                json.dump([p.to_dict() for p in self._presets], output,
+                          indent=2, ensure_ascii=False)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, PRESETS_FILE)
+            temporary = None
         except OSError as e:
             logger.error("Failed to save presets: %s", e)
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError as e:
+                    logger.warning("Failed to remove temporary preset file: %s", e)
 
     def _load(self) -> None:
         if not PRESETS_FILE.exists():
@@ -2319,6 +2378,8 @@ class GameDiscoveryController(QObject):
             game_dir / "bin", game_dir / "bin" / "win64",
             parent / "bin", parent / "bin" / "win64", parent / "bin" / "x64",
             parent / "bin" / "tools_plusplus", parent / "bin" / "win64" / "tools_plusplus",
+            parent / "bin" / "tools_plusplus" / "tools",
+            parent / "bin" / "win64" / "tools_plusplus" / "tools",
             game_dir / "bin" / "tools_plusplus", game_dir / "sourcesdk" / "bin",
         ]
         for sd in search_dirs:
@@ -2332,14 +2393,21 @@ class GameDiscoveryController(QObject):
         mapping = {"vbsp": "vbsp_path", "vvis": "vvis_path",
                    "vrad": "vrad_path", "bspzip": "bspzip_path"}
         for name, attr in mapping.items():
-            for suffix in ("++.exe", "++", ".exe", ""):
-                path = search_dir / f"{name}{suffix}"
-                if path.is_file():
-                    plus = suffix.startswith("++")
-                    if plus or getattr(cfg, attr) is None:
-                        setattr(cfg, attr, path)
-                    cfg.tools_plus_plus = cfg.tools_plus_plus or plus
-                    break
+            stems = (f"{name}++", f"{name}plusplus", name)
+            if name == "bspzip":
+                stems = ("packer++", *stems)
+            previous = getattr(cfg, attr)
+            for stem in stems:
+                path = search_dir / f"{stem}.exe"
+                if not path.is_file():
+                    path = search_dir / stem
+                    if not path.is_file():
+                        continue
+                plus = stem != name
+                if previous is None or (plus and previous.stem.lower() != "packer++"):
+                    setattr(cfg, attr, path)
+                cfg.tools_plus_plus = cfg.tools_plus_plus or plus
+                break
 
     @staticmethod
     def _locate_game_exe(cfg: GameConfig, game_dir: Path) -> None:
@@ -2859,13 +2927,34 @@ class CompileWorker(QThread):
             return False
 
         if process.custom_executable and kind != ProcessKind.CUSTOM:
-            allow_plus = Path(process.custom_executable).stem.endswith("++")
+            allow_plus = exe.stem.lower().endswith(("++", "plusplus"))
         else:
             allow_plus = self.game.plus_for(kind)
-        args = process.build_args(vmf, bsp, self.game.path, allow_plus=allow_plus)
+        if kind == ProcessKind.BSPZIP:
+            flags = {name.lower() for name, _ in process.option_pairs()}
+            if flags & {"-pack", "-zstd"} and exe.stem.lower() != "packer++":
+                self.log_line.emit("BSPZIP: -pack and -zstd require Packer++.",
+                                   LogSeverity.ERROR.value)
+                return False
+            if "-pack" in flags and flags & {"-compress", "-threads", "-zstd", "-deletecubemaps"}:
+                self.log_line.emit("BSPZIP: use automatic packing separately from repacking options.",
+                                   LogSeverity.ERROR.value)
+                return False
+        target = (self._copied_bsp
+                  if kind == ProcessKind.BSPZIP and self._copied_bsp is not None else bsp)
+        args = process.build_args(vmf, target, self.game.path, allow_plus=allow_plus)
         cwd = exe.parent if kind in (ProcessKind.CUBEMAPS, ProcessKind.NAV,
                                      ProcessKind.GAME) else vmf.parent
-        return self._run_executable(exe, args, cwd)
+        if not self._run_executable(exe, args, cwd):
+            return False
+        if target != bsp:
+            try:
+                shutil.copy2(target, bsp)
+            except OSError as e:
+                self.log_line.emit(f"BSPZIP: could not sync {bsp}: {e}",
+                                   LogSeverity.ERROR.value)
+                return False
+        return True
 
     def _copy_bsp(self, bsp: Path) -> bool:
         if not bsp.is_file():
@@ -4697,6 +4786,10 @@ class LogView(QWidget):
         self._counts = {s.value: 0 for s in LogSeverity}
         self._hints_shown: set = set()   # hint keys already explained for the current map
         self._live = False               # True while an unterminated "live" line is at the end
+        self._live_text = ""
+        self._filter: Optional[int] = None
+        self._history = deque(maxlen=9999)
+        self._history_by_level = {}
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
 
@@ -4721,20 +4814,39 @@ class LogView(QWidget):
             LogSeverity.INFO.value: self._make_badge("#58a6ff"),
             LogSeverity.OK.value: self._make_badge("#3fb950"),
         }
-        for lbl in self._badges.values():
-            badges.addWidget(lbl)
+        for severity, button in self._badges.items():
+            self._history_by_level[severity] = deque(maxlen=self._history.maxlen)
+            button.clicked.connect(
+                lambda checked, sev=severity: self._set_filter(sev if checked else None))
+            badges.addWidget(button)
         badges.addStretch()
         lay.addLayout(badges)
         self._refresh_badges()
 
     @staticmethod
-    def _make_badge(color: str) -> QLabel:
-        lbl = QLabel()
-        lbl.setStyleSheet(
-            f"background-color: {rgba(color, 34)}; color: {color}; "
+    def _make_badge(color: str) -> QPushButton:
+        button = QPushButton()
+        button.setCheckable(True)
+        button.setToolTip("Click to show only this level; click again to show all levels.")
+        button.setStyleSheet(
+            f"QPushButton {{ background-color: {rgba(color, 34)}; color: {color}; "
             f"border: 1px solid {rgba(color, 102)}; border-radius: 10px; "
-            f"padding: 4px 10px; font-weight: 600; font-size: 11px;")
-        return lbl
+            f"padding: 4px 10px; font-weight: 600; font-size: 11px; }} "
+            f"QPushButton:hover {{ background-color: {rgba(color, 60)}; }} "
+            f"QPushButton:checked {{ background-color: {rgba(color, 85)}; "
+            f"border-color: {color}; text-decoration: underline; }} "
+            "QPushButton:focus { border-color: palette(text); }")
+        return button
+
+    def _set_filter(self, severity: Optional[int]) -> None:
+        self._filter = severity
+        for level, button in self._badges.items():
+            button.setChecked(level == severity)
+        self._text.clear()
+        self._live = False
+        history = self._history if severity is None else self._history_by_level[severity]
+        self._write(entry for group in history for entry in group)
+        self.set_live(self._live_text)
 
     def _refresh_badges(self) -> None:
         names = {LogSeverity.ERROR.value: "Errors", LogSeverity.WARNING.value: "Warnings",
@@ -4760,7 +4872,8 @@ class LogView(QWidget):
         sb = self._text.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 4
         self._drop_live()
-        if text:
+        self._live_text = text
+        if text and self._filter is None:
             cursor = QTextCursor(self._text.document())
             cursor.movePosition(QTextCursor.MoveOperation.End)
             cursor.insertText(text, QTextCharFormat())
@@ -4771,6 +4884,7 @@ class LogView(QWidget):
     @Slot(str, int)
     def append(self, message: str, severity: int) -> None:
         self._drop_live()
+        self._live_text = ""
         hint: Optional[CompileHint] = None
         if severity not in (LogSeverity.DEBUG.value, LogSeverity.HINT.value):
             if message.startswith(LOG_MAP_MARKER):
@@ -4785,10 +4899,15 @@ class LogView(QWidget):
         if hint is not None and hint.key not in self._hints_shown:
             self._hints_shown.add(hint.key)
             entries.extend((text, LogSeverity.HINT.value) for text in hint.lines())
-        self._write(entries)
+        self._history.append(entries)
+        history = self._history_by_level.get(severity)
+        if history is not None:
+            history.append(entries)
+        if self._filter is None or severity == self._filter:
+            self._write(entries)
         self._refresh_badges()
 
-    def _write(self, entries: List[Tuple[str, int]]) -> None:
+    def _write(self, entries: Iterable[Tuple[str, int]]) -> None:
         sb = self._text.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 4
         cursor = QTextCursor(self._text.document())
@@ -4805,6 +4924,10 @@ class LogView(QWidget):
     def clear(self) -> None:
         self._text.clear()
         self._live = False
+        self._live_text = ""
+        self._history.clear()
+        for history in self._history_by_level.values():
+            history.clear()
         self._hints_shown.clear()
         self._counts = {s.value: 0 for s in LogSeverity}
         self._refresh_badges()
